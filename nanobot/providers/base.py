@@ -12,8 +12,8 @@ from loguru import logger
 @dataclass
 class ToolCallRequest:
     """A tool call request from the LLM."""
-    id: str
-    name: str
+    id: str # 唯一的工具调用 ID，供后续调用结果关联使用。
+    name: str # 模型请求调用的工具名称，对应提供给模型的工具列表中的 name 字段。
     arguments: dict[str, Any]
     provider_specific_fields: dict[str, Any] | None = None
     function_provider_specific_fields: dict[str, Any] | None = None
@@ -38,12 +38,12 @@ class ToolCallRequest:
 @dataclass
 class LLMResponse:
     """Response from an LLM provider."""
-    content: str | None
-    tool_calls: list[ToolCallRequest] = field(default_factory=list)
-    finish_reason: str = "stop"
-    usage: dict[str, int] = field(default_factory=dict)
-    reasoning_content: str | None = None  # Kimi, DeepSeek-R1 etc.
-    thinking_blocks: list[dict] | None = None  # Anthropic extended thinking
+    content: str | None  # 模型返回的正文内容；若本轮主要是发起工具调用，这里可能为空。
+    tool_calls: list[ToolCallRequest] = field(default_factory=list)  # 模型请求执行的工具调用列表。
+    finish_reason: str = "stop"  # 本轮停止原因，如 stop、tool_calls、error。
+    usage: dict[str, int] = field(default_factory=dict)  # token 用量统计，如 prompt/completion/total tokens。
+    reasoning_content: str | None = None  # 模型额外返回的推理文本，如 Kimi、DeepSeek-R1。
+    thinking_blocks: list[dict] | None = None  # 结构化思考块，如 Anthropic extended thinking。
     
     @property
     def has_tool_calls(self) -> bool:
@@ -74,7 +74,7 @@ class LLMProvider(ABC):
     while maintaining a consistent interface.
     """
 
-    _CHAT_RETRY_DELAYS = (1, 2, 4)
+    _CHAT_RETRY_DELAYS = (1, 2, 4) # 重试间隔”，一种简单的退避重试配置，只针对被判断为“可重试错误”的响应进行重试。
     _TRANSIENT_ERROR_MARKERS = (
         "429",
         "rate limit",
@@ -98,13 +98,14 @@ class LLMProvider(ABC):
         "unsupported image input",
     )
 
-    _SENTINEL = object()
+    _SENTINEL = object() # 哨兵对象，接收任意对象，用于区分参数是否被显式传入
 
     def __init__(self, api_key: str | None = None, api_base: str | None = None):
         self.api_key = api_key
         self.api_base = api_base
         self.generation: GenerationSettings = GenerationSettings()
 
+    # 清洗发给 LLM 的 messages 请求体的预处理，主要是把那些会导致部分 provider 报 400 错误的空内容替换掉。比如 MCP 工具调用返回的空字符串，或者一些 provider 不接受的空文本块等。
     @staticmethod
     def _sanitize_empty_content(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Replace empty text content that causes provider 400 errors.
@@ -112,37 +113,53 @@ class LLMProvider(ABC):
         Empty content can appear when MCP tools return nothing. Most providers
         reject empty-string content or empty text blocks in list content.
         """
+        def _empty_content_fallback(message: dict[str, Any]) -> str | None:
+            if message.get("role") == "assistant" and message.get("tool_calls"):
+                return None
+            return "(empty)"
+
+        def _is_empty_text_block(item: Any) -> bool:
+            return (
+                isinstance(item, dict)
+                and item.get("type") in ("text", "input_text", "output_text")
+                and not item.get("text")
+            )
+
         result: list[dict[str, Any]] = []
         for msg in messages:
             content = msg.get("content")
 
+            # 某些 provider 不接受 content=""。
+            # 普通消息改成占位文本；assistant 工具调用消息则保留为 None，
+            # 表示“本轮只有 tool_calls，没有正文”。
             if isinstance(content, str) and not content:
                 clean = dict(msg)
-                clean["content"] = None if (msg.get("role") == "assistant" and msg.get("tool_calls")) else "(empty)"
+                clean["content"] = _empty_content_fallback(msg)
                 result.append(clean)
                 continue
 
             if isinstance(content, list):
-                filtered = [
-                    item for item in content
-                    if not (
-                        isinstance(item, dict)
-                        and item.get("type") in ("text", "input_text", "output_text")
-                        and not item.get("text")
-                    )
-                ]
-                if len(filtered) != len(content):
-                    clean = dict(msg)
-                    if filtered:
-                        clean["content"] = filtered
-                    elif msg.get("role") == "assistant" and msg.get("tool_calls"):
-                        clean["content"] = None
-                    else:
-                        clean["content"] = "(empty)"
-                    result.append(clean)
+                # 删除空文本块，避免多模态/结构化 content 中出现 text 为空
+                # 而被下游 provider 判为非法请求。
+                filtered = [item for item in content if not _is_empty_text_block(item)]
+                if len(filtered) == len(content):
+                    result.append(msg)
                     continue
 
+                clean = dict(msg)
+                # 删除空文本块后：
+                # - 还有剩余内容，就用过滤后的列表；
+                # - 如果整条消息被删空，按上面的规则回退成 None 或 "(empty)"。
+                if filtered:
+                    clean["content"] = filtered
+                else:
+                    clean["content"] = _empty_content_fallback(msg)
+                result.append(clean)
+                continue
+
             if isinstance(content, dict):
+                # 统一 content 形状：把单个内容块包装成列表，便于 provider
+                # 按多段 content 的格式处理。
                 clean = dict(msg)
                 clean["content"] = [content]
                 result.append(clean)
@@ -159,7 +176,9 @@ class LLMProvider(ABC):
         """Keep only provider-safe message keys and normalize assistant content."""
         sanitized = []
         for msg in messages:
+            # 只保留当前 provider 允许的字段，丢弃内部使用或不兼容的键。
             clean = {k: v for k, v in msg.items() if k in allowed_keys}
+            # 某些 provider 要求 assistant message 显式带 content，即使它只有 tool_calls。
             if clean.get("role") == "assistant" and "content" not in clean:
                 clean["content"] = None
             sanitized.append(clean)
@@ -192,17 +211,20 @@ class LLMProvider(ABC):
         """
         pass
 
+    # 是否包含“可重试错误”的特征关键词，如 429、rate limit、timeout 等。
     @classmethod
     def _is_transient_error(cls, content: str | None) -> bool:
         err = (content or "").lower()
         return any(marker in err for marker in cls._TRANSIENT_ERROR_MARKERS)
 
+    # 是否包含“模型不支持图像输入”的特征关键词，如 "image_url is only supported" 等
     @classmethod
     def _is_image_unsupported_error(cls, content: str | None) -> bool:
         err = (content or "").lower()
         return any(marker in err for marker in cls._IMAGE_UNSUPPORTED_MARKERS)
 
     @staticmethod
+    # 将图片内容降级为文本占位，便于不支持图像输入的模型重试。
     def _strip_image_content(messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
         """Replace image_url blocks with text placeholder. Returns None if no images found."""
         found = False
@@ -247,6 +269,7 @@ class LLMProvider(ABC):
         so callers no longer need to thread temperature / max_tokens /
         reasoning_effort through every layer.
         """
+        # 未显式传参时，回落到 provider 级别的默认生成配置。
         if max_tokens is self._SENTINEL:
             max_tokens = self.generation.max_tokens
         if temperature is self._SENTINEL:
@@ -254,6 +277,7 @@ class LLMProvider(ABC):
         if reasoning_effort is self._SENTINEL:
             reasoning_effort = self.generation.reasoning_effort
 
+        # 统一整理 chat() 所需参数，便于后续复用和局部覆盖。
         kw: dict[str, Any] = dict(
             messages=messages, tools=tools, model=model,
             max_tokens=max_tokens, temperature=temperature,
@@ -266,6 +290,7 @@ class LLMProvider(ABC):
             if response.finish_reason != "error":
                 return response
 
+            # 非瞬时错误不做常规重试，但如果只是模型不支持图片，则去掉图片后再试一次。
             if not self._is_transient_error(response.content):
                 if self._is_image_unsupported_error(response.content):
                     stripped = self._strip_image_content(messages)
@@ -274,6 +299,7 @@ class LLMProvider(ABC):
                         return await self._safe_chat(**{**kw, "messages": stripped})
                 return response
 
+            # 对限流、超时、服务端异常等瞬时错误按退避间隔重试。
             logger.warning(
                 "LLM transient error (attempt {}/{}), retrying in {}s: {}",
                 attempt, len(self._CHAT_RETRY_DELAYS), delay,
@@ -281,6 +307,7 @@ class LLMProvider(ABC):
             )
             await asyncio.sleep(delay)
 
+        # 达到预设重试次数后，再做最后一次直接尝试并返回结果。
         return await self._safe_chat(**kw)
 
     @abstractmethod

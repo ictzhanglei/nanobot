@@ -4,7 +4,6 @@ from typing import Any
 
 from nanobot.agent.tools.base import Tool
 
-
 class ToolRegistry:
     """
     Registry for agent tools.
@@ -14,6 +13,11 @@ class ToolRegistry:
 
     def __init__(self):
         self._tools: dict[str, Tool] = {}
+    # {
+    #     "shell_command": ShellTool(),
+    #     "read_file": FileSystemTool(),
+    #     "spawn_agent": SpawnTool(),
+    # }
 
     def register(self, tool: Tool) -> None:
         """Register a tool."""

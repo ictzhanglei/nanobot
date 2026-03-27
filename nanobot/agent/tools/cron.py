@@ -10,11 +10,18 @@ from nanobot.cron.types import CronSchedule
 
 class CronTool(Tool):
     """Tool to schedule reminders and recurring tasks."""
+    # CronTool 是 Agent 暴露给模型的定时任务入口：
+    # - add: 新建一次性、固定间隔或 cron 表达式任务
+    # - list: 查看当前已登记的任务
+    # - remove: 按 job_id 删除任务
+    # 它本身不负责计时与执行，只负责把工具调用转换成 CronService 的增删查操作。
 
     def __init__(self, cron_service: CronService):
         self._cron = cron_service
         self._channel = ""
         self._chat_id = ""
+        # 标记当前这次工具调用是否处于 cron 任务回调上下文中，
+        # 用于禁止在定时任务执行过程中再次新增 cron 任务，避免递归调度。
         self._in_cron_context: ContextVar[bool] = ContextVar("cron_in_context", default=False)
 
     def set_context(self, channel: str, chat_id: str) -> None:

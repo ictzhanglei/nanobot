@@ -48,6 +48,10 @@ def _compute_next_run(schedule: CronSchedule, now_ms: int) -> int | None:
 
 def _validate_schedule_for_add(schedule: CronSchedule) -> None:
     """Validate schedule fields that would otherwise create non-runnable jobs."""
+    # 在任务写入 store 之前做一次轻量校验，提前拦截明显无效的调度配置。
+    # 当前主要检查两类问题：
+    # 1. tz 只能和 cron 类型一起使用，不能用于 at / every
+    # 2. 如果传了 tz，必须是 zoneinfo 能识别的 IANA 时区名
     if schedule.tz and schedule.kind != "cron":
         raise ValueError("tz can only be used with cron schedules")
 
@@ -72,7 +76,8 @@ class CronService:
         self.on_job = on_job
         self._store: CronStore | None = None
         self._last_mtime: float = 0.0
-        self._timer_task: asyncio.Task | None = None
+        self._timer_task: asyncio.Task | None = None  
+        # 始终只保留一个，唤醒最近的 CronJob 的 timer
         self._running = False
 
     def _load_store(self) -> CronStore:
@@ -207,6 +212,7 @@ class CronService:
 
     def _arm_timer(self) -> None:
         """Schedule the next timer tick."""
+        # 找出所有任务中最近的一次触发时间，挂一个异步定时器到_timer_task
         if self._timer_task:
             self._timer_task.cancel()
 
@@ -251,6 +257,10 @@ class CronService:
             response = None
             if self.on_job:
                 response = await self.on_job(job)
+            # TODO: 当前 job 成功/失败的判断只依赖 on_job(job) 是否抛出异常，
+            # 不会检查 response 的内容；因此即使 on_job 返回了 "Error: ..."
+            # 这类业务失败文本，只要没有 raise，job.state.last_status 仍会被记为 "ok"。
+            # 后续可以考虑把 response 纳入判断，或让 on_job 返回结构化执行结果。
 
             job.state.last_status = "ok"
             job.state.last_error = None
@@ -279,6 +289,7 @@ class CronService:
 
     def list_jobs(self, include_disabled: bool = False) -> list[CronJob]:
         """List all jobs."""
+        # 按 include_disabled 决定是否包含已禁用任务，并按 next_run_at_ms 从早到晚排序返回。
         store = self._load_store()
         jobs = store.jobs if include_disabled else [j for j in store.jobs if j.enabled]
         return sorted(jobs, key=lambda j: j.state.next_run_at_ms or float('inf'))

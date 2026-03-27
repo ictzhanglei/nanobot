@@ -33,7 +33,9 @@ if TYPE_CHECKING:
     from nanobot.config.schema import ChannelsConfig, ExecToolConfig, WebSearchConfig
     from nanobot.cron.service import CronService
 
-
+# AgentLoop 负责处理每条消息的完整生命周期：从接收消息、构建上下文、调用 LLM、执行工具调用，到发送回复。
+# AgentLoop 还管理 MCP 连接、工具注册、子代理调度、内存整合等核心功能。它确保同一时间只有一个消息在处理，其他消息排队等待，避免并发导致的上下文混乱。
+# AgentLoop 在commands.py 的 gateway 和 agent 中被实例化
 class AgentLoop:
     """
     The agent loop is the core processing engine.
@@ -180,6 +182,8 @@ class AgentLoop:
             return f'{tc.name}("{val[:40]}…")' if len(val) > 40 else f'{tc.name}("{val}")'
         return ", ".join(_fmt(tc) for tc in tool_calls)
 
+    # 执行一轮 agent 主循环：反复调用 LLM，处理 tool call，并在拿到最终文本回复后结束。
+    # 它只负责本轮 messages 的推理与工具编排，不负责 session 持久化或消息总线收发。
     async def _run_agent_loop(
         self,
         initial_messages: list[dict],
@@ -254,7 +258,12 @@ class AgentLoop:
         return final_content, tools_used, messages
 
     async def run(self) -> None:
-        """Run the agent loop, dispatching messages as tasks to stay responsive to /stop."""
+        """Run the inbound-consumer loop.
+
+        支持 /stop and /restart 两个控制命令。        
+        其它每一个普通消息创建一个_dispatch任务处理。每个任务注册在_active_tasks字典里，
+        用消息的session_key索引，方便管控。类似maopao的TAL，每个TAL消息创建一个freeRTOS的task
+        """
         self._running = True
         await self._connect_mcp()
         logger.info("Agent loop started")
@@ -276,6 +285,10 @@ class AgentLoop:
             else:
                 task = asyncio.create_task(self._dispatch(msg))
                 self._active_tasks.setdefault(msg.session_key, []).append(task)
+                # if msg.session_key not in self._active_tasks:
+                #    self._active_tasks[msg.session_key] = []
+                # self._active_tasks[msg.session_key].append(task)
+
                 task.add_done_callback(lambda t, k=msg.session_key: self._active_tasks.get(k, []) and self._active_tasks[k].remove(t) if t in self._active_tasks.get(k, []) else None)
 
     async def _handle_stop(self, msg: InboundMessage) -> None:
@@ -309,7 +322,13 @@ class AgentLoop:
         asyncio.create_task(_do_restart())
 
     async def _dispatch(self, msg: InboundMessage) -> None:
-        """Process a message under the global lock."""
+        """在全局锁下串行处理单条消息，并负责统一出站/取消/异常收口。
+        每个session_key下面可能有很多任务处理不同的消息，但同一时间只有一个消息在处理，其他消息排队等待锁释放。
+
+        正常情况下将 `_process_message()` 的结果发到 outbound；如果任务被
+        `/stop` 取消，则记录后继续向外抛出取消异常；若 通道是 cli，本轮没有
+        最终文本回复，则发送一条空消息作为“本轮结束”信号
+        """
         async with self._processing_lock:
             try:
                 response = await self._process_message(msg)
@@ -329,6 +348,7 @@ class AgentLoop:
                     channel=msg.channel, chat_id=msg.chat_id,
                     content="Sorry, I encountered an error.",
                 ))
+        # 释放_processing_lock，让下一个消息可以被处理
 
     async def close_mcp(self) -> None:
         """Drain pending background archives, then close MCP connections."""
@@ -360,8 +380,12 @@ class AgentLoop:
         on_progress: Callable[[str], Awaitable[None]] | None = None,
     ) -> OutboundMessage | None:
         """Process a single inbound message and return the response."""
+        # system 是内部伪通道，供subagent等后台任务把结果重新投递给主 agent 处理。
         # System messages: parse origin from chat_id ("channel:chat_id")
         if msg.channel == "system":
+            # 解析 msg.chat_id 为 (channel, chat_id)：
+            # - 如果包含 ":"，按第一个 ":" 分割 → (channel, chat_id)
+            # - 如果不包含 ":"，默认 channel 为 "cli"，整个 msg.chat_id 作为 chat_id
             channel, chat_id = (msg.chat_id.split(":", 1) if ":" in msg.chat_id
                                 else ("cli", msg.chat_id))
             logger.info("Processing system message from {}", msg.sender_id)
@@ -445,6 +469,8 @@ class AgentLoop:
         self.sessions.save(session)
         self._schedule_background(self.memory_consolidator.maybe_consolidate_by_tokens(session))
 
+        # MessageTool 如果已经直接向当前会话发过消息，这一轮就不再补发 final_content，
+        # 否则用户会收到两条回复：一条来自工具发送，一条来自主循环默认返回。
         if (mt := self.tools.get("message")) and isinstance(mt, MessageTool) and mt._sent_in_turn:
             return None
 

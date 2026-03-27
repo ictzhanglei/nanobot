@@ -53,6 +53,10 @@ def _validate_url(url: str) -> tuple[bool, str]:
 
 def _validate_url_safe(url: str) -> tuple[bool, str]:
     """Validate URL with SSRF protection: scheme, domain, and resolved IP check."""
+    # 在基础 URL 合法性校验之外，再做一层安全校验：
+    # - 只允许安全的协议与目标
+    # - 检查域名解析后的真实地址是否落到内网、本机、保留地址等危险范围
+    # 目的是防止 SSRF，让 web_fetch 不能被用来探测或访问内部网络资源
     from nanobot.security.network import validate_url_target
     return validate_url_target(url)
 
@@ -92,6 +96,10 @@ class WebSearchTool(Tool):
         self.proxy = proxy
 
     async def execute(self, query: str, count: int | None = None, **kwargs: Any) -> str:
+        # 搜索流程：
+        # - 先从配置中读取当前启用的搜索 provider，默认使用 brave
+        # - count 如果未传，则回退到配置里的 max_results，并统一限制在 1 到 10 之间
+        # - 然后按 provider 分发到对应的搜索实现；不同 provider 失败时可能继续回退到 DuckDuckGo
         provider = self.config.provider.strip().lower() or "brave"
         n = min(max(count or self.config.max_results, 1), 10)
 
@@ -232,6 +240,11 @@ class WebFetchTool(Tool):
         self.proxy = proxy
 
     async def execute(self, url: str, extractMode: str = "markdown", maxChars: int | None = None, **kwargs: Any) -> str:
+        # 抓取流程：
+        # - 先确定本次允许返回的最大字符数，并对 URL 做安全校验，防止访问非法或内网地址
+        # - 优先尝试使用 Jina Reader 抓取和提取正文
+        # - 如果 Jina 不可用，再回退到本地 readability 提取
+        # - 最终返回统一的 JSON 字符串，包含状态、提取方式、是否截断和正文内容
         max_chars = maxChars or self.max_chars
         is_valid, error_msg = _validate_url_safe(url)
         if not is_valid:
@@ -244,6 +257,11 @@ class WebFetchTool(Tool):
 
     async def _fetch_jina(self, url: str, max_chars: int) -> str | None:
         """Try fetching via Jina Reader API. Returns None on failure."""
+        # 优先使用 Jina Reader 代抓并提取网页正文：
+        # - 把目标 URL 转发给 Jina 的 Reader 接口
+        # - 如果成功，直接拿到标题和正文内容，少做一轮本地 HTML 解析
+        # - 如果被限流、接口失败或没有提取到正文，则返回 None，
+        #   让上层继续回退到本地 readability 方案
         try:
             headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
             jina_key = os.environ.get("JINA_API_KEY", "")
@@ -280,6 +298,12 @@ class WebFetchTool(Tool):
 
     async def _fetch_readability(self, url: str, extract_mode: str, max_chars: int) -> str:
         """Local fallback using readability-lxml."""
+        # 本地兜底抓取方案：
+        # - 直接请求目标网页，并允许有限次数的重定向
+        # - 请求完成后再次校验最终跳转地址，防止借重定向绕过前面的 URL 安全检查
+        # - 如果是 HTML，就用 readability 提取正文，再按 extract_mode 转成 markdown 或纯文本
+        # - 如果是 JSON 或其他文本类型，则按对应方式直接整理返回
+        # - 最终统一封装成 JSON 字符串，便于上层稳定消费
         from readability import Document
 
         try:

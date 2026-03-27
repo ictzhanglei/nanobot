@@ -2,7 +2,7 @@
 
 import hashlib
 import os
-import secrets
+import secrets # 加密安全级别的随机数生成器
 import string
 from typing import Any
 
@@ -19,8 +19,10 @@ _ALLOWED_MSG_KEYS = frozenset({"role", "content", "tool_calls", "tool_call_id", 
 _ANTHROPIC_EXTRA_KEYS = frozenset({"thinking_blocks"})
 _ALNUM = string.ascii_letters + string.digits
 
+import secrets
+
 def _short_tool_id() -> str:
-    """Generate a 9-char alphanumeric ID compatible with all providers (incl. Mistral)."""
+    """生成一个长度为9的随机字母数字ID（仅包含a-zA-Z0-9），用于tool调用标识，兼容各类LLM provider（如Mistral对ID格式的限制）"""
     return "".join(secrets.choice(_ALNUM) for _ in range(9))
 
 

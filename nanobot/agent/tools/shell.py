@@ -79,6 +79,11 @@ class ExecTool(Tool):
         self, command: str, working_dir: str | None = None,
         timeout: int | None = None, **kwargs: Any,
     ) -> str:
+        # 执行流程：
+        # - 先确定本次命令的工作目录和实际超时时间
+        # - 再通过 _guard_command 做安全检查，拦截危险命令、越界路径或内网地址
+        # - 校验通过后异步启动 shell，收集 stdout / stderr
+        # - 如果超时则终止进程；如果输出过长则做截断，避免返回内容过大
         cwd = working_dir or self.working_dir or os.getcwd()
         guard_error = self._guard_command(command, cwd)
         if guard_error:
@@ -91,6 +96,7 @@ class ExecTool(Tool):
             env["PATH"] = env.get("PATH", "") + os.pathsep + self.path_append
 
         try:
+            # 创建一个执行shell命令的子进程，并异步等待其完成
             process = await asyncio.create_subprocess_shell(
                 command,
                 stdout=asyncio.subprocess.PIPE,

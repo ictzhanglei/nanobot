@@ -18,47 +18,49 @@ from typing import Any
 
 @dataclass(frozen=True)
 class ProviderSpec:
-    """One LLM provider's metadata. See PROVIDERS below for real examples.
+    """描述一个 LLM Provider 的元数据配置。
 
-    Placeholders in env_extras values:
-      {api_key}  — the user's API key
-      {api_base} — api_base from config, or this spec's default_api_base
+    下方的 `PROVIDERS` 中给出了完整的真实示例。
+
+    `env_extras` 中的 value 支持以下占位符:
+      {api_key}  — 用户实际配置的 API Key
+      {api_base} — 配置中的 `api_base`，若为空则回退到当前 spec 的 `default_api_base`
     """
 
-    # identity
-    name: str  # config field name, e.g. "dashscope"
-    keywords: tuple[str, ...]  # model-name keywords for matching (lowercase)
-    env_key: str  # LiteLLM env var, e.g. "DASHSCOPE_API_KEY"
-    display_name: str = ""  # shown in `nanobot status`
+    # 基础标识信息
+    name: str  # Provider 的内部名称/配置字段名，例如 "dashscope"
+    keywords: tuple[str, ...]  # 用于按模型名匹配 Provider 的关键字，约定使用小写
+    env_key: str  # 主 API Key 对应的环境变量名，例如 "DASHSCOPE_API_KEY"
+    display_name: str = ""  # 展示名称，例如在 `nanobot status` 中显示
 
-    # model prefixing
-    litellm_prefix: str = ""  # "dashscope" → model becomes "dashscope/{model}"
-    skip_prefixes: tuple[str, ...] = ()  # don't prefix if model already starts with these
+    # LiteLLM 模型名前缀规则
+    litellm_prefix: str = ""  # 例如 "dashscope"：最终模型名会变成 "dashscope/{model}"
+    skip_prefixes: tuple[str, ...] = ()  # 若模型名已以前缀之一开头，则不再重复添加前缀
 
-    # extra env vars, e.g. (("ZHIPUAI_API_KEY", "{api_key}"),)
+    # 额外需要注入的环境变量，例如 (("ZHIPUAI_API_KEY", "{api_key}"),)
     env_extras: tuple[tuple[str, str], ...] = ()
 
-    # gateway / local detection
-    is_gateway: bool = False  # routes any model (OpenRouter, AiHubMix)
-    is_local: bool = False  # local deployment (vLLM, Ollama)
-    detect_by_key_prefix: str = ""  # match api_key prefix, e.g. "sk-or-"
-    detect_by_base_keyword: str = ""  # match substring in api_base URL
-    default_api_base: str = ""  # fallback base URL
+    # 网关 / 本地部署识别相关
+    is_gateway: bool = False  # 是否为网关型 Provider，可代理多种模型，例如 OpenRouter、AiHubMix
+    is_local: bool = False  # 是否为本地部署 Provider，例如 vLLM、Ollama
+    detect_by_key_prefix: str = ""  # 通过 API Key 前缀识别，例如 "sk-or-"
+    detect_by_base_keyword: str = ""  # 通过 api_base 中包含的关键字识别
+    default_api_base: str = ""  # 默认的 API Base 地址，未显式配置时可作为回退值
 
-    # gateway behavior
-    strip_model_prefix: bool = False  # strip "provider/" before re-prefixing
-    litellm_kwargs: dict[str, Any] = field(default_factory=dict)  # extra kwargs passed to LiteLLM
+    # 网关转发行为
+    strip_model_prefix: bool = False  # 是否先去掉原模型名中的 "provider/" 前缀，再重新加 LiteLLM 前缀
+    litellm_kwargs: dict[str, Any] = field(default_factory=dict)  # 调用 LiteLLM 时需要额外传入的参数
 
-    # per-model param overrides, e.g. (("kimi-k2.5", {"temperature": 1.0}),)
+    # 按模型名覆盖默认参数，例如 (("kimi-k2.5", {"temperature": 1.0}),)
     model_overrides: tuple[tuple[str, dict[str, Any]], ...] = ()
 
-    # OAuth-based providers (e.g., OpenAI Codex) don't use API keys
-    is_oauth: bool = False  # if True, uses OAuth flow instead of API key
+    # 是否使用 OAuth 鉴权，例如 OpenAI Codex 这类不直接使用 API Key 的 Provider
+    is_oauth: bool = False  # 为 True 时走 OAuth 流程，而不是 API Key 流程
 
-    # Direct providers bypass LiteLLM entirely (e.g., CustomProvider)
+    # 是否为直连 Provider；为 True 时完全绕过 LiteLLM，例如 CustomProvider
     is_direct: bool = False
 
-    # Provider supports cache_control on content blocks (e.g. Anthropic prompt caching)
+    # 是否支持内容块级别的 cache_control，例如 Anthropic 的 prompt caching
     supports_prompt_caching: bool = False
 
     @property

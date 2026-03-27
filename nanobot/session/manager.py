@@ -46,6 +46,7 @@ class Session:
     @staticmethod
     def _find_legal_start(messages: list[dict[str, Any]]) -> int:
         """Find first index where every tool result has a matching assistant tool_call."""
+        # 返回一个合法的消息索引，使得切片内每个 tool 消息都有对应的 assistant 消息声明了它的 tool_call
         declared: set[str] = set()
         start = 0
         for i, msg in enumerate(messages):
@@ -72,6 +73,7 @@ class Session:
         sliced = unconsolidated[-max_messages:]
 
         # Drop leading non-user messages to avoid starting mid-turn when possible.
+        # 从 user 消息开始切片，避免开头是 assistant/tool 的半条消息导致上下文理解混乱。
         for i, message in enumerate(sliced):
             if message.get("role") == "user":
                 sliced = sliced[i:]
@@ -132,18 +134,26 @@ class SessionManager:
         Returns:
             The session.
         """
+        # 获取会话时按“内存缓存 -> 磁盘加载 -> 新建空会话”的顺序兜底，
+        # 调用方无需关心这个 key 对应的 session 之前是否已经存在。
+        # 内存缓存存在
         if key in self._cache:
             return self._cache[key]
-
+        # 存储加载
         session = self._load(key)
+        # 都没有就新建
         if session is None:
             session = Session(key=key)
-
+        # 无论加载的还是新建的都放入内存缓存
         self._cache[key] = session
         return session
 
     def _load(self, key: str) -> Session | None:
         """Load a session from disk."""
+        # 加载流程：
+        # - 先按当前 sessions 目录定位文件；如果不存在，再检查 legacy 目录并尝试迁移旧文件
+        # - 文件存在后按 JSONL 逐行读取：metadata 行单独解析，会话消息行收集到 messages 列表
+        # - 最终把这些磁盘数据还原成一个 Session 对象；如果读取或解析失败则返回 None
         path = self._get_session_path(key)
         if not path.exists():
             legacy_path = self._get_legacy_session_path(key)
@@ -191,6 +201,10 @@ class SessionManager:
 
     def save(self, session: Session) -> None:
         """Save a session to disk."""
+        # 持久化流程：
+        # - 把 session 写成 JSONL 文件，第一行保存会话级 metadata
+        # - 后续每一行保存一条消息，便于按行读取、排查和兼容追加式历史结构
+        # - 写盘完成后同步更新内存缓存，确保后续 get_or_create 命中的是最新对象
         path = self._get_session_path(session.key)
 
         with open(path, "w", encoding="utf-8") as f:

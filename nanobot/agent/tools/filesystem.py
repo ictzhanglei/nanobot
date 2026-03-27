@@ -14,17 +14,27 @@ def _resolve_path(
     extra_allowed_dirs: list[Path] | None = None,
 ) -> Path:
     """Resolve path against workspace (if relative) and enforce directory restriction."""
+    # 路径解析分两步：
+    # 1. 先把用户传入的 path 规范化为最终绝对路径：
+    #    - 支持展开 `~`
+    #    - 如果是相对路径且提供了 workspace，就按 workspace 进行拼接
+    #    - 再通过 resolve() 消除 `.` / `..`，避免绕过目录限制
+    # 2. 再做访问范围校验：
+    #    - 如果配置了 allowed_dir，则要求最终路径必须位于 allowed_dir
+    #      或 extra_allowed_dirs 之一的内部
+    #    - 否则抛出 PermissionError，阻止访问工作区外路径
     p = Path(path).expanduser()
     if not p.is_absolute() and workspace:
         p = workspace / p
     resolved = p.resolve()
     if allowed_dir:
         all_dirs = [allowed_dir] + (extra_allowed_dirs or [])
+        # 检查 resolved 是否在 allowed_dir 或 extra_allowed_dirs 下面（允许多级子目录）
         if not any(_is_under(resolved, d) for d in all_dirs):
             raise PermissionError(f"Path {path} is outside allowed directory {allowed_dir}")
     return resolved
 
-
+# path 是否在 directory 下面（允许多级子目录）
 def _is_under(path: Path, directory: Path) -> bool:
     try:
         path.relative_to(directory.resolve())
@@ -99,6 +109,10 @@ class ReadFileTool(_FsTool):
             if not fp.is_file():
                 return f"Error: Not a file: {path}"
 
+            # 读取整个文件后按行分页返回：
+            # - offset 使用 1-based 行号，决定从哪一行开始读
+            # - limit 控制最多返回多少行，未传时使用默认值
+            # - 返回内容会附带行号，便于后续继续定位和增量阅读大文件
             all_lines = fp.read_text(encoding="utf-8").splitlines()
             total = len(all_lines)
 
@@ -163,6 +177,11 @@ class WriteFileTool(_FsTool):
 
     async def execute(self, path: str, content: str, **kwargs: Any) -> str:
         try:
+            # 写文件流程：
+            # - 先把传入路径解析成受限范围内的最终路径
+            # - 如果父目录不存在则自动创建
+            # - 再用 UTF-8 编码把 content 整体写入目标文件
+            # 这是覆盖写入，不是追加写入；如果文件已存在，会用新内容替换旧内容
             fp = self._resolve(path)
             fp.parent.mkdir(parents=True, exist_ok=True)
             fp.write_text(content, encoding="utf-8")
@@ -239,6 +258,12 @@ class EditFileTool(_FsTool):
         replace_all: bool = False, **kwargs: Any,
     ) -> str:
         try:
+            # 编辑文件流程：
+            # - 先解析并校验目标路径，确保文件存在且可访问
+            # - 读取原文件内容，并统一按 LF 处理，减少 CRLF/LF 差异带来的匹配失败
+            # - 优先做精确匹配；如果失败，再尝试按“逐行去首尾空白”的宽松方式定位 old_text
+            # - 默认只替换第一次匹配；当 replace_all=true 时替换所有匹配项
+            # - 写回时会尽量保留原文件的换行风格
             fp = self._resolve(path)
             if not fp.exists():
                 return f"Error: File not found: {path}"
@@ -341,6 +366,11 @@ class ListDirTool(_FsTool):
         max_entries: int | None = None, **kwargs: Any,
     ) -> str:
         try:
+            # 列目录流程：
+            # - 先解析并校验目录路径，确认目标存在且确实是目录
+            # - recursive=false 时只列出当前层内容；recursive=true 时递归遍历子目录
+            # - 遍历过程中会跳过 .git、node_modules、__pycache__ 等常见噪声目录
+            # - 最终结果受 max_entries 限制，避免一次性返回过多条目
             dp = self._resolve(path)
             if not dp.exists():
                 return f"Error: Directory not found: {path}"

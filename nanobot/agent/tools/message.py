@@ -51,23 +51,38 @@ class MessageTool(Tool):
             "properties": {
                 "content": {
                     "type": "string",
-                    "description": "The message content to send"
+                    "description": "The message content to send to the user",
+                    "minLength": 1,
                 },
                 "channel": {
                     "type": "string",
-                    "description": "Optional: target channel (telegram, discord, etc.)"
+                    "description": (
+                        "Optional target channel (telegram, discord, etc.). "
+                        "If omitted, use the current conversation channel."
+                    ),
+                    "minLength": 1,
                 },
                 "chat_id": {
                     "type": "string",
-                    "description": "Optional: target chat/user ID"
+                    "description": (
+                        "Optional target chat or user ID. "
+                        "If omitted, use the current conversation chat ID."
+                    ),
+                    "minLength": 1,
                 },
                 "media": {
                     "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional: list of file paths to attach (images, audio, documents)"
-                }
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                    },
+                    "description": (
+                        "Optional list of local file paths to attach "
+                        "(images, audio, documents, etc.)."
+                    ),
+                },
             },
-            "required": ["content"]
+            "required": ["content"],
         }
 
     async def execute(
@@ -101,6 +116,10 @@ class MessageTool(Tool):
 
         try:
             await self._send_callback(msg)
+            # 如果这条消息发回的是“当前这轮对话对应的默认 channel/chat”，
+            # 说明 MessageTool 已经直接给当前用户回过消息了。
+            # 记录这个标记，供 AgentLoop 在本轮结束时跳过默认 final_content 发送，
+            # 避免用户同时收到一条工具消息和一条主循环最终回复。
             if channel == self._default_channel and chat_id == self._default_chat_id:
                 self._sent_in_turn = True
             media_info = f" with {len(media)} attachments" if media else ""
